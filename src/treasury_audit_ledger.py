@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
 GENESIS_HASH = "GENESIS_ROOT_V1"
-DEFAULT_RECEIVER_GENERAL = "RG-CANADA-CRF"
 
 
 def utc_now_iso() -> str:
@@ -27,12 +26,6 @@ def compute_event_hash(
     return hashlib.sha256(message).hexdigest()
 
 
-def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_def: str) -> None:
-    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
-    if column not in cols:
-        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
-
-
 def init_db(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     conn.execute("PRAGMA foreign_keys = ON;")
@@ -45,7 +38,6 @@ def init_db(db_path: Path) -> sqlite3.Connection:
             revenue_stream TEXT NOT NULL,
             amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
             currency TEXT NOT NULL DEFAULT 'CAD',
-            receiver_general_ref TEXT NOT NULL DEFAULT 'RG-CANADA-CRF',
             source_ref TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
@@ -70,22 +62,8 @@ def init_db(db_path: Path) -> sqlite3.Connection:
             recipient_ref TEXT NOT NULL,
             amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
             currency TEXT NOT NULL DEFAULT 'CAD',
-            receiver_general_ref TEXT NOT NULL DEFAULT 'RG-CANADA-CRF',
             clearing_ref TEXT,
             status TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        );
-
-        CREATE TABLE IF NOT EXISTS receiver_general_flows (
-            rg_flow_id TEXT PRIMARY KEY,
-            rg_account_ref TEXT NOT NULL DEFAULT 'RG-CANADA-CRF',
-            direction TEXT NOT NULL CHECK (direction IN ('IN_TO_RG', 'OUT_FROM_RG')),
-            related_record_type TEXT NOT NULL,
-            related_record_id TEXT NOT NULL,
-            tx_date TEXT NOT NULL,
-            amount_cents INTEGER NOT NULL CHECK (amount_cents >= 0),
-            currency TEXT NOT NULL DEFAULT 'CAD',
-            clearing_ref TEXT,
             created_at TEXT NOT NULL
         );
 
@@ -109,18 +87,6 @@ def init_db(db_path: Path) -> sqlite3.Connection:
             recorded_at TEXT NOT NULL
         );
         """
-    )
-    _ensure_column(
-        conn,
-        "tax_inflows",
-        "receiver_general_ref",
-        f"TEXT NOT NULL DEFAULT '{DEFAULT_RECEIVER_GENERAL}'",
-    )
-    _ensure_column(
-        conn,
-        "disbursements",
-        "receiver_general_ref",
-        f"TEXT NOT NULL DEFAULT '{DEFAULT_RECEIVER_GENERAL}'",
     )
     conn.commit()
     return conn
@@ -158,45 +124,6 @@ def append_ledger_event(
     return event_hash
 
 
-def record_receiver_general_flow(
-    conn: sqlite3.Connection,
-    rg_flow_id: str,
-    direction: str,
-    related_record_type: str,
-    related_record_id: str,
-    tx_date: str,
-    amount_cents: int,
-    clearing_ref: str | None = None,
-    rg_account_ref: str = DEFAULT_RECEIVER_GENERAL,
-    currency: str = "CAD",
-    recorded_at: str | None = None,
-) -> str:
-    ts = recorded_at or utc_now_iso()
-    record = {
-        "rg_flow_id": rg_flow_id,
-        "rg_account_ref": rg_account_ref,
-        "direction": direction,
-        "related_record_type": related_record_type,
-        "related_record_id": related_record_id,
-        "tx_date": tx_date,
-        "amount_cents": amount_cents,
-        "currency": currency,
-        "clearing_ref": clearing_ref,
-        "created_at": ts,
-    }
-    conn.execute(
-        """
-        INSERT INTO receiver_general_flows (
-            rg_flow_id, rg_account_ref, direction, related_record_type,
-            related_record_id, tx_date, amount_cents, currency, clearing_ref, created_at
-        ) VALUES (:rg_flow_id, :rg_account_ref, :direction, :related_record_type,
-                  :related_record_id, :tx_date, :amount_cents, :currency, :clearing_ref, :created_at)
-        """,
-        record,
-    )
-    return append_ledger_event(conn, "RECEIVER_GENERAL_FLOW_RECORDED", rg_flow_id, record, ts)
-
-
 def record_tax_inflow(
     conn: sqlite3.Connection,
     inflow_id: str,
@@ -206,8 +133,6 @@ def record_tax_inflow(
     amount_cents: int,
     source_ref: str,
     currency: str = "CAD",
-    receiver_general_ref: str = DEFAULT_RECEIVER_GENERAL,
-    record_rg_flow: bool = True,
 ) -> str:
     ts = utc_now_iso()
     record = {
@@ -217,7 +142,6 @@ def record_tax_inflow(
         "revenue_stream": revenue_stream,
         "amount_cents": amount_cents,
         "currency": currency,
-        "receiver_general_ref": receiver_general_ref,
         "source_ref": source_ref,
         "created_at": ts,
     }
@@ -226,28 +150,13 @@ def record_tax_inflow(
             """
             INSERT INTO tax_inflows (
                 inflow_id, fiscal_year, reporting_period, revenue_stream,
-                amount_cents, currency, receiver_general_ref, source_ref, created_at
+                amount_cents, currency, source_ref, created_at
             ) VALUES (:inflow_id, :fiscal_year, :reporting_period, :revenue_stream,
-                      :amount_cents, :currency, :receiver_general_ref, :source_ref, :created_at)
+                      :amount_cents, :currency, :source_ref, :created_at)
             """,
             record,
         )
-        ev_hash = append_ledger_event(conn, "TAX_INFLOW_RECORDED", inflow_id, record, ts)
-        if record_rg_flow:
-            record_receiver_general_flow(
-                conn,
-                rg_flow_id=f"RGF-IN-{inflow_id}",
-                direction="IN_TO_RG",
-                related_record_type="tax_inflows",
-                related_record_id=inflow_id,
-                tx_date=reporting_period,
-                amount_cents=amount_cents,
-                clearing_ref=f"RG-DEPOSIT:{inflow_id}",
-                rg_account_ref=receiver_general_ref,
-                currency=currency,
-                recorded_at=ts,
-            )
-        return ev_hash
+        return append_ledger_event(conn, "TAX_INFLOW_RECORDED", inflow_id, record, ts)
 
 
 def record_program_allocation(
@@ -300,8 +209,6 @@ def record_disbursement(
     clearing_ref: str | None,
     status: str,
     currency: str = "CAD",
-    receiver_general_ref: str = DEFAULT_RECEIVER_GENERAL,
-    record_rg_flow: bool = True,
 ) -> str:
     ts = utc_now_iso()
     record = {
@@ -312,7 +219,6 @@ def record_disbursement(
         "recipient_ref": recipient_ref,
         "amount_cents": amount_cents,
         "currency": currency,
-        "receiver_general_ref": receiver_general_ref,
         "clearing_ref": clearing_ref,
         "status": status,
         "created_at": ts,
@@ -322,32 +228,15 @@ def record_disbursement(
             """
             INSERT INTO disbursements (
                 disbursement_id, allocation_id, tx_date, outflow_type,
-                recipient_ref, amount_cents, currency, receiver_general_ref,
-                clearing_ref, status, created_at
+                recipient_ref, amount_cents, currency, clearing_ref, status, created_at
             ) VALUES (:disbursement_id, :allocation_id, :tx_date, :outflow_type,
-                      :recipient_ref, :amount_cents, :currency, :receiver_general_ref,
-                      :clearing_ref, :status, :created_at)
+                      :recipient_ref, :amount_cents, :currency, :clearing_ref, :status, :created_at)
             """,
             record,
         )
-        ev_hash = append_ledger_event(
+        return append_ledger_event(
             conn, "DISBURSEMENT_RECORDED", disbursement_id, record, ts
         )
-        if record_rg_flow:
-            record_receiver_general_flow(
-                conn,
-                rg_flow_id=f"RGF-OUT-{disbursement_id}",
-                direction="OUT_FROM_RG",
-                related_record_type="disbursements",
-                related_record_id=disbursement_id,
-                tx_date=tx_date,
-                amount_cents=amount_cents,
-                clearing_ref=clearing_ref,
-                rg_account_ref=receiver_general_ref,
-                currency=currency,
-                recorded_at=ts,
-            )
-        return ev_hash
 
 
 def attach_audit_evidence(
@@ -420,168 +309,6 @@ def verify_hash_chain(conn: sqlite3.Connection) -> Tuple[bool, List[str]]:
         expected_prev_hash = event_hash
 
     return len(errors) == 0, errors
-
-
-def cross_verify_tables_against_ledger(conn: sqlite3.Connection) -> Tuple[bool, List[str]]:
-    mismatches: List[str] = []
-
-    def _latest_payload(event_type: str, record_id: str) -> Dict[str, Any] | None:
-        row = conn.execute(
-            """
-            SELECT canonical_payload FROM ledger_events
-            WHERE event_type = ? AND record_id = ?
-            ORDER BY seq DESC LIMIT 1
-            """,
-            (event_type, record_id),
-        ).fetchone()
-        return json.loads(row[0]) if row else None
-
-    for r in conn.execute(
-        """
-        SELECT inflow_id, fiscal_year, reporting_period, revenue_stream,
-               amount_cents, currency, receiver_general_ref, source_ref, created_at
-        FROM tax_inflows
-        """
-    ).fetchall():
-        expected = {
-            "inflow_id": r[0],
-            "fiscal_year": r[1],
-            "reporting_period": r[2],
-            "revenue_stream": r[3],
-            "amount_cents": int(r[4]),
-            "currency": r[5],
-            "receiver_general_ref": r[6],
-            "source_ref": r[7],
-            "created_at": r[8],
-        }
-        if _latest_payload("TAX_INFLOW_RECORDED", r[0]) != expected:
-            mismatches.append(f"tax_inflows mismatch for {r[0]}")
-
-    for r in conn.execute(
-        """
-        SELECT allocation_id, fiscal_year, department_code, program_code,
-               authority_type, allocated_cents, currency, source_ref, created_at
-        FROM program_allocations
-        """
-    ).fetchall():
-        expected = {
-            "allocation_id": r[0],
-            "fiscal_year": r[1],
-            "department_code": r[2],
-            "program_code": r[3],
-            "authority_type": r[4],
-            "allocated_cents": int(r[5]),
-            "currency": r[6],
-            "source_ref": r[7],
-            "created_at": r[8],
-        }
-        if _latest_payload("PROGRAM_ALLOCATION_RECORDED", r[0]) != expected:
-            mismatches.append(f"program_allocations mismatch for {r[0]}")
-
-    for r in conn.execute(
-        """
-        SELECT disbursement_id, allocation_id, tx_date, outflow_type,
-               recipient_ref, amount_cents, currency, receiver_general_ref,
-               clearing_ref, status, created_at
-        FROM disbursements
-        """
-    ).fetchall():
-        expected = {
-            "disbursement_id": r[0],
-            "allocation_id": r[1],
-            "tx_date": r[2],
-            "outflow_type": r[3],
-            "recipient_ref": r[4],
-            "amount_cents": int(r[5]),
-            "currency": r[6],
-            "receiver_general_ref": r[7],
-            "clearing_ref": r[8],
-            "status": r[9],
-            "created_at": r[10],
-        }
-        if _latest_payload("DISBURSEMENT_RECORDED", r[0]) != expected:
-            mismatches.append(f"disbursements mismatch for {r[0]}")
-
-    for r in conn.execute(
-        """
-        SELECT rg_flow_id, rg_account_ref, direction, related_record_type,
-               related_record_id, tx_date, amount_cents, currency, clearing_ref, created_at
-        FROM receiver_general_flows
-        """
-    ).fetchall():
-        expected = {
-            "rg_flow_id": r[0],
-            "rg_account_ref": r[1],
-            "direction": r[2],
-            "related_record_type": r[3],
-            "related_record_id": r[4],
-            "tx_date": r[5],
-            "amount_cents": int(r[6]),
-            "currency": r[7],
-            "clearing_ref": r[8],
-            "created_at": r[9],
-        }
-        if _latest_payload("RECEIVER_GENERAL_FLOW_RECORDED", r[0]) != expected:
-            mismatches.append(f"receiver_general_flows mismatch for {r[0]}")
-
-    for r in conn.execute(
-        """
-        SELECT evidence_id, target_record_type, target_record_id,
-               evidence_kind, source_locator, artifact_sha256, recorded_at
-        FROM audit_evidence
-        """
-    ).fetchall():
-        expected = {
-            "evidence_id": r[0],
-            "target_record_type": r[1],
-            "target_record_id": r[2],
-            "evidence_kind": r[3],
-            "source_locator": r[4],
-            "artifact_sha256": r[5],
-            "recorded_at": r[6],
-        }
-        if _latest_payload("AUDIT_EVIDENCE_ATTACHED", r[0]) != expected:
-            mismatches.append(f"audit_evidence mismatch for {r[0]}")
-
-    return len(mismatches) == 0, mismatches
-
-
-def get_receiver_general_summary(conn: sqlite3.Connection) -> Dict[str, Any]:
-    rows = conn.execute(
-        """
-        SELECT
-            rg_account_ref,
-            COALESCE(SUM(CASE WHEN direction = 'IN_TO_RG' THEN amount_cents ELSE 0 END), 0) AS in_cents,
-            COALESCE(SUM(CASE WHEN direction = 'OUT_FROM_RG' THEN amount_cents ELSE 0 END), 0) AS out_cents
-        FROM receiver_general_flows
-        GROUP BY rg_account_ref
-        ORDER BY rg_account_ref ASC
-        """
-    ).fetchall()
-
-    accounts: List[Dict[str, Any]] = []
-    total_in = 0
-    total_out = 0
-    for acct, in_c, out_c in rows:
-        in_int = int(in_c)
-        out_int = int(out_c)
-        total_in += in_int
-        total_out += out_int
-        accounts.append(
-            {
-                "rg_account_ref": acct,
-                "in_to_rg_cents": in_int,
-                "out_from_rg_cents": out_int,
-                "net_rg_position_cents": in_int - out_int,
-            }
-        )
-
-    return {
-        "accounts": accounts,
-        "total_in_to_rg_cents": total_in,
-        "total_out_from_rg_cents": total_out,
-        "total_net_rg_position_cents": total_in - total_out,
-    }
 
 
 def check_allocation_caps(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
@@ -673,12 +400,10 @@ def check_missing_disbursement_evidence(
 def run_reconciliation_checks(conn: sqlite3.Connection) -> Dict[str, Any]:
     over_allocations = check_allocation_caps(conn)
     missing_evidence = check_missing_disbursement_evidence(conn)
-    rg_summary = get_receiver_general_summary(conn)
     return {
         "passed": len(over_allocations) == 0 and len(missing_evidence) == 0,
         "over_allocations": over_allocations,
         "missing_evidence": missing_evidence,
-        "receiver_general": rg_summary,
     }
 
 
@@ -748,17 +473,12 @@ def run_demo() -> None:
         )
 
         chain_ok, chain_errs = verify_hash_chain(conn)
-        tables_ok, table_errs = cross_verify_tables_against_ledger(conn)
         print("Chain valid:", chain_ok)
         for err in chain_errs:
             print("  CHAIN ERROR:", err)
-        print("Tables match ledger:", tables_ok)
-        for err in table_errs:
-            print("  TABLE MISMATCH:", err)
 
         recon = run_reconciliation_checks(conn)
         print("Reconciliation passed:", recon["passed"])
-        print("Receiver General summary:", recon["receiver_general"])
         for item in recon["over_allocations"]:
             print("  OVER ALLOCATION:", item)
         for item in recon["missing_evidence"]:
